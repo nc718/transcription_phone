@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: yemot-gemini-transcription-api
+    runtime: node
+    plan: starter
+    buildCommand: npm install
+    startCommand: npm start
+    envVars:
+      - key: YEMOT_TOKEN
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: TRANSCRIPTS_DIR
+        value: /var/data/transcripts
+      - key: GEMINI_MODEL
+        value: gemini-2.5-flash
+    disk:
+      name: transcripts
+      mountPath: /var/data
+      sizeGB: 1
