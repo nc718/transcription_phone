@@ -7,7 +7,7 @@ const { AlignmentType, Document, HeadingLevel, Packer, Paragraph } = require('do
 const PORT = Number(process.env.PORT || 3000);
 const YEMOT_TOKEN = process.env.YEMOT_TOKEN;
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
-const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.6-flash';
+const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
 const TRANSCRIPTS_DIR = path.resolve(process.env.TRANSCRIPTS_DIR || path.join(__dirname, 'transcripts'));
 const MAX_INLINE_AUDIO_BYTES = 18 * 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 60_000;
@@ -30,6 +30,23 @@ function getSingleQueryValue(value, name) {
   return value.trim();
 }
 
+function getIsraelTimestamp(date = new Date()) {
+  const parts = Object.fromEntries(
+    new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Jerusalem',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      fractionalSecondDigits: 3,
+      hourCycle: 'h23'
+    }).formatToParts(date).map(({ type, value }) => [type, value])
+  );
+  return `${parts.year}-${parts.month}-${parts.day}_${parts.hour}-${parts.minute}-${parts.second}-${parts.fractionalSecond}`;
+}
+
 function parseRecordingPath(value) {
   const file = getSingleQueryValue(value, 'ApiFile');
   if (
@@ -43,11 +60,11 @@ function parseRecordingPath(value) {
   return file;
 }
 
-function parseTeudatZehut(value) {
+function parseListAllInformationId(value) {
   const enterId = getSingleQueryValue(value, 'ApiEnterID');
-  const match = /^teudat_zehut-(\d+)$/.exec(enterId);
+  const match = /^list_all_information-(\d+)$/.exec(enterId);
   if (!match) {
-    throw new Error('ApiEnterID must have the format teudat_zehut-<digits>');
+    throw new Error('ApiEnterID must have the format list_all_information-<digits>');
   }
   return match[1];
 }
@@ -180,8 +197,12 @@ async function transcribeAudio(audio, mimeType) {
   return transcript;
 }
 
-async function saveTranscript(transcript, username, time) {
-  await fs.mkdir(TRANSCRIPTS_DIR, { recursive: true });
+async function saveTranscript(transcript, username, listAllInformationId, timestamp) {
+  const userDirectory = path.join(
+    TRANSCRIPTS_DIR,
+    `${username}_${listAllInformationId}`
+  );
+  await fs.mkdir(userDirectory, { recursive: true });
 
   const document = new Document({
     sections: [
@@ -197,7 +218,7 @@ async function saveTranscript(transcript, username, time) {
             alignment: AlignmentType.RIGHT
           }),
           new Paragraph({
-            text: `זמן: ${time}`,
+            text: `זמן: ${timestamp}`,
             alignment: AlignmentType.RIGHT
           }),
           ...transcript.split(/\r?\n/).map((line) => new Paragraph({
@@ -209,7 +230,7 @@ async function saveTranscript(transcript, username, time) {
     ]
   });
 
-  const filePath = path.join(TRANSCRIPTS_DIR, `${username}_${time}.docx`);
+  const filePath = path.join(userDirectory, `${username}_${timestamp}.docx`);
   await fs.writeFile(filePath, await Packer.toBuffer(document));
 }
 
@@ -218,11 +239,11 @@ function reportFailure(stage, error) {
   console.error(JSON.stringify({ event: 'recording_job_failure', stage, errorType }));
 }
 
-async function processRecording({ recordingPath, teudatZehut, username, time }) {
+async function processRecording({ recordingPath, listAllInformationId, username, timestamp }) {
   const extension = path.extname(recordingPath);
   const primaryCopyTask = copyRecording(
     recordingPath,
-    `ivr2:2/TeudatZehut/${teudatZehut}`
+    `ivr2:2/ListAllInformation/${listAllInformationId}`
   ).then(
     () => ({ ok: true }),
     (error) => ({ ok: false, error })
@@ -231,7 +252,7 @@ async function processRecording({ recordingPath, teudatZehut, username, time }) 
   const transcriptionTask = (async () => {
     const { audio, mimeType } = await downloadRecording(recordingPath);
     const transcript = await transcribeAudio(audio, mimeType);
-    await saveTranscript(transcript, username, time);
+    await saveTranscript(transcript, username, listAllInformationId, timestamp);
     return { ok: true };
   })().then(
     (result) => result,
@@ -244,7 +265,7 @@ async function processRecording({ recordingPath, teudatZehut, username, time }) 
   ]);
 
   if (!copyResult.ok) {
-    reportFailure('copy_to_identity_folder', copyResult.error);
+    reportFailure('copy_to_list_all_information_folder', copyResult.error);
   }
   if (!transcriptionResult.ok) {
     reportFailure('transcribe_or_save_docx', transcriptionResult.error);
@@ -258,7 +279,7 @@ async function processRecording({ recordingPath, teudatZehut, username, time }) 
   try {
     await copyRecording(
       recordingPath,
-      `ivr2:9/${username}${time}${extension}`
+      `ivr2:9/${username}${timestamp}${extension}`
     );
     console.info(JSON.stringify({ event: 'recording_job_fallback_copy_completed' }));
   } catch (error) {
@@ -267,13 +288,14 @@ async function processRecording({ recordingPath, teudatZehut, username, time }) 
 }
 
 app.get('/', (request, response) => {
+  const timestamp = getIsraelTimestamp();
   let job;
   try {
     job = {
       recordingPath: parseRecordingPath(request.query.ApiFile),
-      teudatZehut: parseTeudatZehut(request.query.ApiEnterID),
+      listAllInformationId: parseListAllInformationId(request.query.ApiEnterID),
       username: safeFilenamePart(request.query.ApiEnterIDName, 'ApiEnterIDName', 100),
-      time: safeFilenamePart(request.query.ApiTime, 'ApiTime', 64)
+      timestamp
     };
   } catch (error) {
     response.status(400).type('text/plain').send(error.message);
