@@ -1,14 +1,11 @@
 const path = require('node:path');
-const fs = require('node:fs/promises');
 const express = require('express');
 const { GoogleGenAI } = require('@google/genai');
-const { AlignmentType, Document, HeadingLevel, Packer, Paragraph } = require('docx');
 
 const PORT = Number(process.env.PORT || 3000);
 const YEMOT_TOKEN = process.env.YEMOT_TOKEN;
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
-const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.6-flash';
-const TRANSCRIPTS_DIR = path.resolve(process.env.TRANSCRIPTS_DIR || path.join(__dirname, 'transcripts'));
+const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
 const MAX_INLINE_AUDIO_BYTES = 18 * 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 60_000;
 
@@ -47,17 +44,49 @@ function getIsraelTimestamp(date = new Date()) {
   return `${parts.year}-${parts.month}-${parts.day}_${parts.hour}-${parts.minute}-${parts.second}-${parts.fractionalSecond}`;
 }
 
-function parseRecordingPath(value) {
-  const file = getSingleQueryValue(value, 'ApiFile');
+function validateRecordingPath(file, parameterName, allowLeadingSlash = false) {
+  const pathValue = allowLeadingSlash ? file.slice(1) : file;
   if (
-    file.startsWith('/') ||
+    (!allowLeadingSlash && file.startsWith('/')) ||
     file.includes('\\') ||
     /[\u0000-\u001f]/.test(file) ||
-    file.split('/').some((part) => part === '.' || part === '..')
+    pathValue === '' ||
+    pathValue.split('/').some((part) => part === '' || part === '.' || part === '..')
   ) {
-    throw new Error('Invalid ApiFile path');
+    throw new Error(`Invalid ${parameterName} path`);
   }
   return file;
+}
+
+function parseRecordingSource(query) {
+  const hasApiFile = Object.prototype.hasOwnProperty.call(query, 'ApiFile');
+  const hasWhat = Object.prototype.hasOwnProperty.call(query, 'what');
+  if (hasApiFile === hasWhat) {
+    throw new Error('Provide exactly one of ApiFile or what');
+  }
+
+  const parameterName = hasApiFile ? 'ApiFile' : 'what';
+  const value = getSingleQueryValue(query[parameterName], parameterName);
+  if (hasApiFile) {
+    const recordingPath = validateRecordingPath(value, parameterName);
+    return {
+      sourcePath: `ivr2:${recordingPath}`,
+      recordingPath
+    };
+  }
+
+  if (!value.startsWith('ivr2:/')) {
+    throw new Error('what must be a full path beginning with ivr2:/');
+  }
+  const recordingPath = validateRecordingPath(
+    value.slice('ivr2:'.length),
+    parameterName,
+    true
+  );
+  return {
+    sourcePath: `ivr2:${recordingPath}`,
+    recordingPath
+  };
 }
 
 function parseListAllInformationId(value) {
@@ -109,10 +138,6 @@ function getAudioMimeType(recordingPath, contentType) {
   throw new Error('Could not determine the recording audio format');
 }
 
-function getSourcePath(recordingPath) {
-  return `ivr2:${recordingPath}`;
-}
-
 function yemotApiUrl(endpoint, parameters) {
   const url = new URL(`https://www.call2all.co.il/ym/api/${endpoint}`);
   url.searchParams.set('token', YEMOT_TOKEN);
@@ -122,9 +147,9 @@ function yemotApiUrl(endpoint, parameters) {
   return url;
 }
 
-async function downloadRecording(recordingPath) {
+async function downloadRecording(sourcePath, recordingPath) {
   const response = await fetch(
-    yemotApiUrl('DownloadFile', { path: getSourcePath(recordingPath) }),
+    yemotApiUrl('DownloadFile', { path: sourcePath }),
     { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) }
   );
   if (!response.ok) {
@@ -151,11 +176,11 @@ async function downloadRecording(recordingPath) {
   };
 }
 
-async function copyRecording(recordingPath, target) {
+async function copyRecording(sourcePath, target) {
   const response = await fetch(
     yemotApiUrl('FileAction', {
       action: 'copy',
-      what: getSourcePath(recordingPath),
+      what: sourcePath,
       target
     }),
     { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) }
@@ -197,41 +222,27 @@ async function transcribeAudio(audio, mimeType) {
   return transcript;
 }
 
-async function saveTranscript(transcript, username, listAllInformationId, timestamp) {
-  const userDirectory = path.join(
-    TRANSCRIPTS_DIR,
-    `${username}_${listAllInformationId}`
-  );
-  await fs.mkdir(userDirectory, { recursive: true });
-
-  const document = new Document({
-    sections: [
-      {
-        children: [
-          new Paragraph({
-            text: 'תמלול הקלטה',
-            heading: HeadingLevel.HEADING_1,
-            alignment: AlignmentType.RIGHT
-          }),
-          new Paragraph({
-            text: `שם משתמש: ${username}`,
-            alignment: AlignmentType.RIGHT
-          }),
-          new Paragraph({
-            text: `זמן: ${timestamp}`,
-            alignment: AlignmentType.RIGHT
-          }),
-          ...transcript.split(/\r?\n/).map((line) => new Paragraph({
-            text: line || ' ',
-            alignment: AlignmentType.RIGHT
-          }))
-        ]
-      }
-    ]
+async function saveTranscript(transcript, listAllInformationId) {
+  const response = await fetch('https://www.call2all.co.il/ym/api/UploadTextFile', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded'
+    },
+    body: new URLSearchParams({
+      token: YEMOT_TOKEN,
+      what: `ivr2:/22/${listAllInformationId}.tts`,
+      contents: transcript
+    }),
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
   });
+  if (!response.ok) {
+    throw new Error(`Yemot UploadTextFile returned HTTP ${response.status}`);
+  }
 
-  const filePath = path.join(userDirectory, `${username}_${timestamp}.docx`);
-  await fs.writeFile(filePath, await Packer.toBuffer(document));
+  const result = await response.json();
+  if (result.responseStatus !== 'OK') {
+    throw new Error(result.message || `Yemot UploadTextFile status: ${result.responseStatus}`);
+  }
 }
 
 function reportFailure(stage, error) {
@@ -239,10 +250,10 @@ function reportFailure(stage, error) {
   console.error(JSON.stringify({ event: 'recording_job_failure', stage, errorType }));
 }
 
-async function processRecording({ recordingPath, listAllInformationId, username, timestamp }) {
+async function processRecording({ sourcePath, recordingPath, listAllInformationId, username, timestamp }) {
   const extension = path.extname(recordingPath);
   const primaryCopyTask = copyRecording(
-    recordingPath,
+    sourcePath,
     `ivr2:2/ListAllInformation/${listAllInformationId}`
   ).then(
     () => ({ ok: true }),
@@ -250,9 +261,9 @@ async function processRecording({ recordingPath, listAllInformationId, username,
   );
 
   const transcriptionTask = (async () => {
-    const { audio, mimeType } = await downloadRecording(recordingPath);
+    const { audio, mimeType } = await downloadRecording(sourcePath, recordingPath);
     const transcript = await transcribeAudio(audio, mimeType);
-    await saveTranscript(transcript, username, listAllInformationId, timestamp);
+    await saveTranscript(transcript, listAllInformationId);
     return { ok: true };
   })().then(
     (result) => result,
@@ -268,7 +279,7 @@ async function processRecording({ recordingPath, listAllInformationId, username,
     reportFailure('copy_to_list_all_information_folder', copyResult.error);
   }
   if (!transcriptionResult.ok) {
-    reportFailure('transcribe_or_save_docx', transcriptionResult.error);
+    reportFailure('transcribe_or_save_tts', transcriptionResult.error);
   }
 
   if (copyResult.ok && transcriptionResult.ok) {
@@ -278,7 +289,7 @@ async function processRecording({ recordingPath, listAllInformationId, username,
 
   try {
     await copyRecording(
-      recordingPath,
+      sourcePath,
       `ivr2:9/${username}${timestamp}${extension}`
     );
     console.info(JSON.stringify({ event: 'recording_job_fallback_copy_completed' }));
@@ -292,7 +303,7 @@ app.get('/', (request, response) => {
   let job;
   try {
     job = {
-      recordingPath: parseRecordingPath(request.query.ApiFile),
+      ...parseRecordingSource(request.query),
       listAllInformationId: parseListAllInformationId(request.query.ApiEnterID),
       username: safeFilenamePart(request.query.ApiEnterIDName, 'ApiEnterIDName', 100),
       timestamp
